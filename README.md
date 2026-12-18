@@ -69,7 +69,7 @@ debug.slideup.mode=<N>   按位选择补丁，bit i 对应第 i 条补丁
 # 1. 编译 native 库（只需要 Android NDK，脚本自动定位）
 bash scripts/build_native.sh
 
-# 2. 编译 APK（Gradle 8.9 + JDK 17）
+# 2. 编译 APK（Gradle 9.9.4 + JDK 17）
 gradle :app:assembleRelease
 ```
 
