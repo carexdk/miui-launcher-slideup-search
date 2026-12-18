@@ -11,7 +11,7 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="恢复新版小米系统桌面（国内版）被移除的桌面上滑全局搜索：设置里重新出现「全局搜索」选项，并阻止开机把上滑手势强制改回无操作。" />
+            android:value="恢复新版小米系统桌面（国内版）被移除的桌面上滑全局搜索，支持 Java 版（7.50）与 Flutter 版（8.01）桌面。" />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />

@@ -1,7 +1,12 @@
 package com.carexdk.miui.slideupsearch;
 
+import android.app.Activity;
+import android.content.ContentResolver;
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
 import android.provider.Settings;
+import android.view.MotionEvent;
 
 import java.util.Map;
 
@@ -13,34 +18,36 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * Restores the "swipe up for global search" gesture that the Chinese build of
- * MIUI/HyperOS Launcher 7.50 removed.
+ * Restores the "swipe up for global search" gesture removed from the Chinese
+ * build of MIUI/HyperOS Launcher.
  *
- * Analysis of RELEASE-4.39.9.6369 (old, feature present) vs
- * RELEASE-7.50.06.2610 (new, feature gone) showed the gesture engine is
- * still fully present in the new build:
- *   Workspace.onVerticalFling -> GlobalSearchGestureMonitor.onVerticalFling
- *     -> SearchBarContainer.openSearch("home_up")
- * gated by SearchEdgeLayout.isBottomGlobalSearchEnable(), which in list
- * setting mode is LauncherGestureController.slideUpIsSearch(), i.e. the
- * Settings.System value com.miui.home.preferences.launcher_slideup_gesture
- * equals "global_search".
+ * Two launcher generations are handled:
  *
- * The new Chinese build only removed the feature at three points:
- *   1. GlobalSearchUtil.updateslideUpGestureGlobalSearch() forcibly rewrites
- *      a stored "global_search" slide-up gesture to "no_action" at startup.
- *   2. MiuiHomeSettings (Chinese) no longer offers the global-search entry
- *      in the slide-up gesture list, nor maps it back to "global_search".
- *   3. BaseAllAppsSettingsFragment (Chinese) does the same.
+ * A) Java launcher (verified on RELEASE-7.50.06.2610): the gesture engine is
+ *    intact (Workspace.onVerticalFling -> GlobalSearchGestureMonitor ->
+ *    openSearch("home_up"), gated by launcher_slideup_gesture=global_search).
+ *    The Chinese build only removed it at three points: a startup migration
+ *    rewriting global_search -> no_action, and the two settings pages dropping
+ *    the global-search entry. This module undoes those three removals and
+ *    restores the gesture once, then respects the user's settings choice.
  *
- * This module undoes exactly those three removals, and on first run sets the
- * slide-up gesture to global search once (the value the new build forced to
- * no_action), after which the user can change it freely in launcher settings.
+ * B) Flutter/Rust launcher (verified on RELEASE-8.01.03.1036): no dex, logic
+ *    in libapp.so (Dart) + libapp_launcher.so (Rust). The slide-up search code
+ *    still exists (openBySlideUp, initSlideUp gates: region=...) and reads the
+ *    same Settings.System key, but the region gate disables it for CN even
+ *    when the value is global_search (verified on device: value pinned to
+ *    global_search, launcher restarted, swipe up does nothing; the global
+ *    search intent itself works). So for this generation the module pins the
+ *    setting value and detects the swipe-up fling itself on the launcher
+ *    activity, then fires the same intent the old launcher fired:
+ *    ACTION_SEARCH, qsb://query?ref=home_up, package com.android.quicksearchbox.
+ *    Fling thresholds mirror the old GlobalSearchGestureMonitor.
  */
 public class MainHook implements IXposedHookLoadPackage {
 
     private static final String TAG = "SlideUpSearch";
     private static final String LAUNCHER_PACKAGE = "com.miui.home";
+    private static final String LAUNCHER_ACTIVITY = "com.miui.home.launcher.Launcher";
 
     private static final String GESTURE_KEY =
             "com.miui.home.preferences.launcher_slideup_gesture";
@@ -53,29 +60,32 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!LAUNCHER_PACKAGE.equals(lpparam.packageName)) {
             return;
         }
-        // Only the main launcher process hosts the workspace and its settings.
         if (!LAUNCHER_PACKAGE.equals(lpparam.processName)) {
             return;
         }
         ClassLoader cl = lpparam.classLoader;
-        hookForcedReset(cl);
-        hookSettingsClass(cl, "com.miui.home.settings.MiuiHomeSettings");
-        hookSettingsClass(cl, "com.miui.home.settings.BaseAllAppsSettingsFragment");
-        XposedBridge.log(TAG + ": hooks installed for " + lpparam.processName);
+        boolean javaLauncher = hookForcedReset(cl);
+        if (javaLauncher) {
+            hookSettingsClass(cl, "com.miui.home.settings.MiuiHomeSettings");
+            hookSettingsClass(cl, "com.miui.home.settings.BaseAllAppsSettingsFragment");
+            XposedBridge.log(TAG + ": Java launcher hooks installed");
+        } else {
+            hookSettingsPin();
+            hookSwipeUpDetector();
+            XposedBridge.log(TAG + ": Flutter launcher hooks installed");
+        }
     }
 
-    /**
-     * 1) Stop the startup migration that rewrites global_search -> no_action,
-     *    and restore the gesture once so the feature is back immediately.
-     */
-    private void hookForcedReset(ClassLoader cl) {
+    // ------------------------------------------------------------------ A
+
+    /** Returns true when the Java launcher classes are present. */
+    private boolean hookForcedReset(ClassLoader cl) {
         try {
             Class<?> globalSearchUtil = XposedHelpers.findClass(
                     "com.miui.home.launcher.GlobalSearchUtil", cl);
             XposedBridge.hookAllMethods(globalSearchUtil,
                     "updateslideUpGestureGlobalSearch",
                     XC_MethodReplacement.returnConstant(null));
-
             XposedBridge.hookAllMethods(globalSearchUtil, "init",
                     new XC_MethodHook() {
                         @Override
@@ -83,8 +93,10 @@ public class MainHook implements IXposedHookLoadPackage {
                             restoreGestureOnce(cl);
                         }
                     });
+            return true;
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": hookForcedReset failed: " + t);
+            XposedBridge.log(TAG + ": no Java launcher classes (" + t + ")");
+            return false;
         }
     }
 
@@ -100,7 +112,7 @@ public class MainHook implements IXposedHookLoadPackage {
             String marker = Settings.System.getString(
                     context.getContentResolver(), RESTORED_MARKER_KEY);
             if (marker != null) {
-                return; // Already restored once; respect the user's later choice.
+                return;
             }
             Settings.System.putString(
                     context.getContentResolver(), GESTURE_KEY, GLOBAL_SEARCH);
@@ -112,15 +124,9 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    /**
-     * 2) + 3) Put the global-search entry back into the Chinese slide-up
-     * gesture settings list and its label -> value map, in the same order
-     * the old build used: global search, content center, no action.
-     */
     private void hookSettingsClass(ClassLoader cl, String className) {
         try {
             Class<?> clazz = XposedHelpers.findClass(className, cl);
-
             XposedBridge.hookAllMethods(clazz, "getSlideUpEntriesForChinesePhone",
                     new XC_MethodHook() {
                         @Override
@@ -136,7 +142,6 @@ public class MainHook implements IXposedHookLoadPackage {
                                     globalSearch, contentCenter, noAction});
                         }
                     });
-
             XposedBridge.hookAllMethods(clazz, "initSlideUpContentMapChinese",
                     new XC_MethodHook() {
                         @Override
@@ -154,6 +159,130 @@ public class MainHook implements IXposedHookLoadPackage {
                     });
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": hookSettingsClass " + className + " failed: " + t);
+        }
+    }
+
+    // ------------------------------------------------------------------ B
+
+    /** Pin the slide-up gesture setting to global_search in this process. */
+    private void hookSettingsPin() {
+        try {
+            XposedBridge.hookAllMethods(Settings.System.class, "getString",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (param.args.length == 2
+                                    && GESTURE_KEY.equals(param.args[1])) {
+                                param.setResult(GLOBAL_SEARCH);
+                            }
+                        }
+                    });
+            XposedBridge.hookAllMethods(Settings.System.class, "putString",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args.length == 3
+                                    && GESTURE_KEY.equals(param.args[1])
+                                    && !GLOBAL_SEARCH.equals(param.args[2])) {
+                                param.args[2] = GLOBAL_SEARCH;
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hookSettingsPin failed: " + t);
+        }
+    }
+
+    // Swipe-up fling detection on the launcher activity.
+    private float downX;
+    private float downY;
+    private long downTime;
+    private boolean tracking;
+    private long lastTriggerTime;
+
+    private void hookSwipeUpDetector() {
+        try {
+            XposedBridge.hookAllMethods(Activity.class, "dispatchTouchEvent",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            Activity activity = (Activity) param.thisObject;
+                            if (!LAUNCHER_ACTIVITY.equals(
+                                    activity.getClass().getName())) {
+                                return;
+                            }
+                            MotionEvent event = (MotionEvent) param.args[0];
+                            onTouch(activity, event);
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hookSwipeUpDetector failed: " + t);
+        }
+    }
+
+    private void onTouch(Activity activity, MotionEvent event) {
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                downX = event.getX();
+                downY = event.getY();
+                downTime = event.getEventTime();
+                tracking = true;
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                tracking = false;
+                break;
+            case MotionEvent.ACTION_CANCEL:
+                tracking = false;
+                break;
+            case MotionEvent.ACTION_UP:
+                if (!tracking) {
+                    return;
+                }
+                tracking = false;
+                float dx = event.getX() - downX;
+                float dy = downY - event.getY(); // up is positive
+                long dt = event.getEventTime() - downTime;
+                if (dt <= 0 || dt > 600) {
+                    return;
+                }
+                float density = activity.getResources()
+                        .getDisplayMetrics().density;
+                int height = activity.getResources()
+                        .getDisplayMetrics().heightPixels;
+                float velocity = dy / dt * 1000f; // px/s
+                // Thresholds mirror the old GlobalSearchGestureMonitor:
+                // fast upward fling, real travel distance, mostly vertical,
+                // not starting in the status-bar or system-gesture areas.
+                if (dy < 100 * density
+                        || velocity < 1600
+                        || Math.abs(dx) > dy * 0.5f
+                        || downY < height * 0.12f
+                        || downY > height * 0.92f) {
+                    return;
+                }
+                long now = event.getEventTime();
+                if (now - lastTriggerTime < 800) {
+                    return;
+                }
+                lastTriggerTime = now;
+                openGlobalSearch(activity);
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void openGlobalSearch(Activity activity) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_SEARCH);
+            intent.setData(Uri.parse("qsb://query?ref=home_up"));
+            intent.setPackage("com.android.quicksearchbox");
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            activity.startActivity(intent);
+            XposedBridge.log(TAG + ": swipe-up global search opened");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": openGlobalSearch failed: " + t);
         }
     }
 }

@@ -40,8 +40,8 @@ jobs:
         run: |
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk \
-            dist/miui-launcher-slideup-search-1.0.0.apk
-          sha256sum dist/miui-launcher-slideup-search-1.0.0.apk
+            dist/miui-launcher-slideup-search-2.0.0.apk
+          sha256sum dist/miui-launcher-slideup-search-2.0.0.apk
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
