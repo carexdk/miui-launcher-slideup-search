@@ -3,20 +3,8 @@
 
     <application
         android:label="桌面上滑搜索"
+        android:description="@string/module_description"
         android:icon="@android:drawable/ic_menu_search"
-        android:allowBackup="false">
+        android:allowBackup="false" />
 
-        <meta-data
-            android:name="xposedmodule"
-            android:value="true" />
-        <meta-data
-            android:name="xposeddescription"
-            android:value="恢复新版小米系统桌面（国内版）被移除的桌面上滑全局搜索，支持 Java 版（7.50）与 Flutter 版（8.01）桌面。" />
-        <meta-data
-            android:name="xposedminversion"
-            android:value="82" />
-        <meta-data
-            android:name="xposedscope"
-            android:resource="@array/xposed_scope" />
-    </application>
 </manifest>

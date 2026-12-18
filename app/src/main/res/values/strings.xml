@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="module_description">恢复 HyperOS 4 新版小米系统桌面（8.01，Flutter/Dart + Rust）被移除的桌面上滑全局搜索。仅支持系统桌面 8.01，需 LSPosed v2.2.0 及以上。</string>
+</resources>

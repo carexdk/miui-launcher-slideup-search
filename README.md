@@ -1,46 +1,86 @@
 # MIUI 桌面上滑搜索恢复（LSPosed 模块）
 
-恢复新版小米系统桌面（国内版）被移除的「桌面上滑全局搜索」。
-同时支持两代桌面，模块运行时自动判断：
+恢复 HyperOS 4 新版小米系统桌面（`RELEASE-8.01.03.1036`，Flutter/Dart + Rust，
+国内版）被移除的「桌面上滑全局搜索」。
 
-## Java 版桌面（如 RELEASE-7.50.06.2610）
+**仅支持系统桌面 8.01**（`com.miui.home` versionCode `801031036`，arm64-v8a）。
+需要 LSPosed v2.2.0 及以上（支持 HyperOS Runtime 注入）。
 
-对比旧版 `RELEASE-4.39.9.6369` 反编译：手势引擎完整保留
-（`Workspace.onVerticalFling` → `GlobalSearchGestureMonitor` →
-`openSearch("home_up")`，由 `launcher_slideup_gesture=global_search`
-决定），国内版只在三处摘掉功能：启动时强制把 `global_search`
-改回 `no_action`、两个设置页去掉「全局搜索」选项及映射。
+## 为什么必须走 native
 
-模块拦掉强制改写、把选项加回去（顺序同旧版），首次运行把上滑
-手势设回 `global_search` 一次，之后尊重用户在设置里的选择。
+8.01 桌面是 `hyos_spawner` fork 出来的 HyperOS Runtime 进程，没有 ART Activity，
+Flutter 界面由 `libapp.so`（Dart AOT）+ `libapp_launcher.so`（Rust）驱动。
+传统 Java Xposed hook 在这个进程里无从下手，必须由 native 模块直接修改
+`libapp.so` 里的 Dart 代码。
 
-## Flutter/Rust 版桌面（如 RELEASE-8.01.03.1036）
+## 工作原理（v3.0.0）
 
-包里无 dex，逻辑在 `libapp.so`（Dart）+ `libapp_launcher.so`（Rust）。
-上滑搜索代码仍在（`openBySlideUp`、`initSlideUp gates: region=`），
-读同一个设置键，但地区门控对 CN 直接禁用：实测把设置值钉为
-`global_search` 并重启桌面，上滑仍无反应，而全局搜索 Intent 本身
-可用。
+1. 模块是 libxposed API 102 模块：`META-INF/xposed/module.prop`、`java_init.list`、
+   `native_init.list`、`scope.list`（作用域固定为 `com.miui.home`）。
+2. LSPosed 把 Java 入口 `ModuleEntry` 加载进桌面进程后，入口调用
+   `System.loadLibrary("SlideUpSearch")`；LSPosed 触发 `native_init`，把
+   `libSlideUpSearch.so` 载入同一个进程（`libSlideUpSearch.so` 只依赖
+   libc/libdl/liblog，不能依赖 libc++_shared，HYOS 的 linker namespace 里没有它）。
+3. native 线程轮询 `/proc/self/maps`，通过 APK 内 `lib/arm64-v8a/libapp.so` 条目的
+   文件偏移（`0x18d8000`）定位内存里的 Dart 镜像，校验 ELF 头后对 5 处
+   `isChineseRom` 地区门控做指令改写（原始字不匹配则整组拒绝，fail-closed）：
 
-模块因此在桌面进程内：把该设置键钉在 `global_search`（防写回），
-并在桌面 Activity 上按旧版 `GlobalSearchGestureMonitor` 的判定
-（快速上滑、距离 ≥100dp、速度 ≥1600px/s、主要垂直方向、避开
-状态栏与底部系统手势区）识别上滑手势，发出旧版同款 Intent：
-`ACTION_SEARCH` + `qsb://query?ref=home_up` →
-`com.android.quicksearchbox`。
+   | 位置（libapp.so vaddr） | 原指令 | 改为 | 作用 |
+   |---|---|---|---|
+   | `0x166ee58` | `tbnz w0,#4,0x166ef14` | `nop` | `OverlayGetxController.initInternationalCenterController` 不再提前返回，国内版也注册 `InternationalContentCenterSwipeController` |
+   | `0x16de83c` | `tbz w0,#4,0x16de850` | `b 0x16de850` | `InternationalContentCenterSwipeController._canShowEffect` 跳过地区门控，上滑可以拦截 |
+   | `0x166d9a8` | `tbnz w0,#4,0x166d9fc` | `nop` | `_LauncherOverlayWidgetState._buildContent` 国内版也构造上滑动作对象 |
+   | `0x1e24624` | `tbz w0,#4,0x1e24630` | `b 0x1e24630` | `InternationalContentCenter.openBySlideUp` 跳过地区门控 |
+   | `0x1e24808` | `tbz w0,#4,0x1e24814` | `b 0x1e24814` | `InternationalContentCenter.openSearchBySlideUp` 跳过地区门控 |
 
-注意：抽屉模式下上滑是应用抽屉，与本模块手势冲突，请在经典
-桌面模式下使用；文件夹/小部件内快速上滑滚动也可能触发，属已知
-取舍。
+4. 上滑松手后，Rust 侧的 overlay 服务握手在国内版不会真正打开内容中心，
+   所以模块通过 LSPosed 的 `hook_func` 在
+   `InternationalContentCenterSwipeController.onTouchEvent`（`0x1117144`）入口
+   装了一个 Dart ABI 跳板：调用原函数后，若事件是 `PointerUpEvent`
+   （Dart class id `0x19b4`/`0x1cb1`），直接调用桌面的上滑入口闭包
+   `0x166daa0`（`openBySlideUp(context, mode)`），由桌面自己的
+   `OpenSearchUtil` 解析并拉起全局搜索。
 
-## 使用
+   实测链路（logcat）：
+   ```
+   SlideUpSearchNative: slide-up triggered: closure returned (count=1)
+   flutter: [Info]InternationalContentCenter, openBySlideUp(globalSearchWithFallback): pkg=0
+   flutter: [Info]InternationalContentCenter, openSearchBySlideUp: com.android.quicksearchbox/com.android.quicksearchbox.SearchActivityTransparent
+   ```
 
-1. 安装 APK，在 LSPosed 里启用模块，作用域勾选「系统桌面」
-   （`com.miui.home`）。
-2. 重启系统桌面（或重启手机）。
-3. 经典桌面模式下在桌面上滑打开全局搜索。
+> 首次触发时系统可能弹出「用哪个应用打开」选择器（Google App 与系统搜索都声明了
+> `android.search.action.GLOBAL_SEARCH`），选择「系统搜索 / 小米搜索」并设为默认后
+> 即可直接打开。`launcher_slideup_gesture` 设置值不影响本模块（实测 `no_action`
+> 与 `content_center` 均可触发）。
+
+调试开关（系统属性，每个进程启动时读取一次）：
+
+```
+debug.slideup.mode=0     只校验不修改
+debug.slideup.mode=31    五处补丁 + 跳板全开（缺省）
+debug.slideup.mode=<N>   按位选择补丁，bit i 对应第 i 条补丁
+```
+
+改完属性后重启桌面（`killall com.miui.home`）生效。
 
 ## 构建
 
-GitHub Actions 云端构建（`.github/workflows/build.yml`），
-release 签名密钥在仓库 Secrets 中注入，备份在家服务器 `.secrets`。
+```bash
+# 1. 编译 native 库（只需要 Android NDK，脚本自动定位）
+bash scripts/build_native.sh
+
+# 2. 编译 APK（Gradle 8.9 + JDK 17）
+gradle :app:assembleRelease
+```
+
+GitHub Actions 云端构建见 `.github/workflows/build.yml`，release 签名密钥在仓库
+Secrets 中注入，备份在家服务器 `.secrets`。
+
+## 安装
+
+1. 安装 APK，在 LSPosed 里启用模块并确认作用域勾选「系统桌面」（`com.miui.home`）。
+2. 重启系统桌面（或重启手机）。
+3. 经典桌面模式下在桌面上滑即可打开全局搜索。
+
+> 注意：如果重装过模块（卸载再装），LSPosed 会清掉启用状态和作用域，需要重新勾选；
+> 覆盖安装（同签名）不受影响。
