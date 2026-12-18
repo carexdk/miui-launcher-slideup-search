@@ -13,7 +13,7 @@ Flutter 界面由 `libapp.so`（Dart AOT）+ `libapp_launcher.so`（Rust）驱�
 传统 Java Xposed hook 在这个进程里无从下手，必须由 native 模块直接修改
 `libapp.so` 里的 Dart 代码。
 
-## 工作原理（v3.0.0）
+## 工作原理（v1.0.0）
 
 1. 模块是 libxposed API 102 模块：`META-INF/xposed/module.prop`、`java_init.list`、
    `native_init.list`、`scope.list`（作用域固定为 `com.miui.home`）。
