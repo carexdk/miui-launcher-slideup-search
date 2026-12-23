@@ -13,7 +13,7 @@ Flutter 界面由 `libapp.so`（Dart AOT）+ `libapp_launcher.so`（Rust）驱�
 传统 Java Xposed hook 在这个进程里无从下手，必须由 native 模块直接修改
 `libapp.so` 里的 Dart 代码。
 
-## 工作原理（v1.0.0）
+## 工作原理（v1.0.1）
 
 1. 模块是 libxposed API 102 模块：`META-INF/xposed/module.prop`、`java_init.list`、
    `native_init.list`、`scope.list`（作用域固定为 `com.miui.home`）。
@@ -52,6 +52,20 @@ Flutter 界面由 `libapp.so`（Dart AOT）+ `libapp_launcher.so`（Rust）驱�
 > `android.search.action.GLOBAL_SEARCH`），选择「系统搜索 / 小米搜索」并设为默认后
 > 即可直接打开。`launcher_slideup_gesture` 设置值不影响本模块（实测 `no_action`
 > 与 `content_center` 均可触发）。
+
+### 补丁为什么需要巡检（v1.0.1 起）
+
+桌面进程把 `libapp.so` 以**私有可执行映射**直接从 APK 读入。模块对这 5 处指令和
+`onTouchEvent` 入口（hook prologue）的改写落在该映射的 COW 私有页上；进程运行期间
+这些页可能被内存回收丢弃，内核随后从 APK 重新 page-in，指令便恢复成原始字节，
+表现为「过一段时间上滑搜索失效，重启桌面又好了」。
+
+v1.0.1 起，worker 在打补丁后常驻为巡检线程（每 2 秒）：发现任一补丁字或 hook 入口
+回到 APK 原始字节，立即重写并重新 `mlock` 该页。可用下面的日志确认：
+
+```
+SlideUpSearchNative: watchdog re-applied 2 reverted site(s) (round=1)
+```
 
 调试开关（系统属性，每个进程启动时读取一次）：
 
