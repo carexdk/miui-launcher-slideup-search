@@ -116,6 +116,20 @@ NativeApiEntries g_entries{};
 int g_worker_running = 0;
 int g_patch_done = 0;
 
+// The launcher maps libapp.so directly from the APK as a private executable
+// mapping. Our writes to it land on copy-on-write private pages; those pages can
+// be discarded at runtime (by the process's own memory trimming / reclaim), so
+// the kernel later re-faults them from the APK and the original instructions
+// come back. The watchdog keeps the patched bytes (and the inline hook prologue)
+// pinned by re-checking them periodically and re-writing them when they revert.
+const uint64_t kHookPrologueWords = 4;  // adrp/add/br/nop written by hook_func
+const uint32_t kWatchdogIntervalUs = 2 * 1000 * 1000;
+
+uintptr_t g_patched_base = 0;
+int g_patched_mode = 0;
+uint32_t g_hook_prologue[kHookPrologueWords] = {0};
+int g_hook_armed = 0;
+
 }  // namespace
 
 extern "C" {
@@ -344,18 +358,56 @@ uintptr_t find_libapp_base(void) {
     return verify_elf_header(base) ? base : 0;
 }
 
-int apply_site(uintptr_t base, const PatchSite *site) {
-    uintptr_t address = base + (uintptr_t)site->offset;
+// Pin a page so the kernel does not reclaim it (which would drop the COW page
+// and re-fault the original bytes from the APK). Failure is non-fatal: the
+// watchdog still repairs the bytes. Log the first failure only.
+void pin_page(uintptr_t address) {
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) return;
+    uintptr_t page = address & ~(uintptr_t)(page_size - 1);
+    static int warned = 0;
+    if (mlock((const void *)page, (size_t)page_size) != 0) {
+        if (!__atomic_exchange_n(&warned, 1, __ATOMIC_ACQ_REL)) {
+            LOGI("mlock(%p) failed (non-fatal, watchdog will repair): %s",
+                 (void *)page, strerror(errno));
+        }
+    }
+}
+
+// Write one instruction word, mapping the page writable for the store and
+// restoring execute-only permissions afterwards.
+int write_word(uintptr_t address, uint32_t value, const char *name) {
     long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0) return 0;
     uintptr_t page = address & ~(uintptr_t)(page_size - 1);
+    if (mprotect((void *)page, (size_t)page_size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        LOGE("site %s: mprotect(rwx) failed: %s", name, strerror(errno));
+        return 0;
+    }
+    __atomic_store_n((uint32_t *)address, value, __ATOMIC_RELEASE);
+    __builtin___clear_cache((char *)address, (char *)address + sizeof(value));
+    if (mprotect((void *)page, (size_t)page_size, PROT_READ | PROT_EXEC) != 0) {
+        LOGE("site %s: mprotect(rx) restore failed: %s", name, strerror(errno));
+    }
+    uint32_t written = __atomic_load_n((const uint32_t *)address, __ATOMIC_ACQUIRE);
+    if (written != value) {
+        LOGE("site %s: write verification failed: got 0x%08x", name, written);
+        return 0;
+    }
+    return 1;
+}
+
+// Returns 1 when the site holds the replacement word afterwards (already
+// applied or newly written), 0 when the page does not match the expected build.
+int apply_site(uintptr_t base, const PatchSite *site, int quiet) {
+    uintptr_t address = base + (uintptr_t)site->offset;
     if (!range_mapped(address, sizeof(uint32_t), 1)) {
         LOGE("site %s: target page is not mapped executable", site->name);
         return 0;
     }
 
-    uint32_t current = 0;
-    memcpy(&current, (const void *)address, sizeof(current));
+    uint32_t current = __atomic_load_n((const uint32_t *)address, __ATOMIC_ACQUIRE);
+    if (current == site->replacement) return 1;
     if (current != site->expected) {
         LOGE("site %s rejected: at 0x%llx expected 0x%08x got 0x%08x",
              site->name, (unsigned long long)site->offset,
@@ -363,27 +415,16 @@ int apply_site(uintptr_t base, const PatchSite *site) {
         return 0;
     }
 
-    if (mprotect((void *)page, (size_t)page_size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        LOGE("site %s: mprotect(rwx) failed: %s", site->name, strerror(errno));
-        return 0;
+    if (!write_word(address, site->replacement, site->name)) return 0;
+    pin_page(address);
+    if (!quiet) {
+        LOGI("site %s patched at 0x%llx: 0x%08x -> 0x%08x",
+             site->name, (unsigned long long)site->offset,
+             site->expected, site->replacement);
+    } else {
+        LOGI("site %s re-applied at 0x%llx (page had been reverted)",
+             site->name, (unsigned long long)site->offset);
     }
-
-    uint32_t replacement = site->replacement;
-    memcpy((void *)address, &replacement, sizeof(replacement));
-    __builtin___clear_cache((char *)address, (char *)address + sizeof(replacement));
-    if (mprotect((void *)page, (size_t)page_size, PROT_READ | PROT_EXEC) != 0) {
-        LOGE("site %s: mprotect(rx) restore failed: %s", site->name, strerror(errno));
-    }
-
-    uint32_t written = 0;
-    memcpy(&written, (const void *)address, sizeof(written));
-    if (written != site->replacement) {
-        LOGE("site %s: write verification failed: got 0x%08x", site->name, written);
-        return 0;
-    }
-    LOGI("site %s patched at 0x%llx: 0x%08x -> 0x%08x",
-         site->name, (unsigned long long)site->offset,
-         site->expected, site->replacement);
     return 1;
 }
 
@@ -430,7 +471,7 @@ void *patch_worker(void *unused) {
             LOGI("site %s skipped by mode=%d", kSites[index].name, mode);
             continue;
         }
-        if (apply_site(base, &kSites[index])) {
+        if (apply_site(base, &kSites[index], 0)) {
             ++patched;
         } else {
             ++failed;
@@ -446,6 +487,14 @@ void *patch_worker(void *unused) {
         if (rc == 0 && g_touch_original != NULL) {
             LOGI("hook installed: onTouchEvent=%p original=%p closure=%p",
                  target, g_touch_original, g_trigger_closure);
+            for (uint64_t i = 0; i < kHookPrologueWords; ++i) {
+                g_hook_prologue[i] = __atomic_load_n(
+                    (const uint32_t *)((uintptr_t)target + i * 4), __ATOMIC_ACQUIRE);
+            }
+            g_hook_armed = 1;
+            for (uint64_t i = 0; i < kHookPrologueWords; ++i) {
+                pin_page((uintptr_t)target + i * 4);
+            }
         } else {
             LOGE("hook_func failed: rc=%d original=%p", rc, g_touch_original);
         }
@@ -453,8 +502,60 @@ void *patch_worker(void *unused) {
         LOGE("hook skipped: failed=%d hook_func=%p", failed, (void *)g_entries.hook_func);
     }
 
+    g_patched_base = base;
+    g_patched_mode = mode;
     __atomic_store_n(&g_patch_done, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g_worker_running, 0, __ATOMIC_RELEASE);
+
+    // Watchdog: stay alive for the lifetime of the process. If the launcher's
+    // private COW pages get reclaimed and the original bytes are re-faulted
+    // from the APK, rewrite them immediately.
+    int rewrites = 0;
+    for (;;) {
+        usleep(kWatchdogIntervalUs);
+        int restored = 0;
+        if (mode != 0) {
+            for (int index = 0; index < kSiteCount; ++index) {
+                if ((mode & (1 << index)) == 0) continue;
+                const PatchSite *site = &kSites[index];
+                uintptr_t address = base + (uintptr_t)site->offset;
+                if (!range_mapped(address, sizeof(uint32_t), 1)) continue;
+                uint32_t current = __atomic_load_n((const uint32_t *)address,
+                                                   __ATOMIC_ACQUIRE);
+                if (current == site->replacement) continue;
+                if (current != site->expected) continue;
+                if (apply_site(base, site, 1)) {
+                    ++restored;
+                }
+            }
+            if (g_hook_armed) {
+                uintptr_t target = base + (uintptr_t)kTouchEventOffset;
+                if (range_mapped(target, sizeof(uint32_t), 1)) {
+                    int reverted = 0;
+                    for (uint64_t i = 0; i < kHookPrologueWords; ++i) {
+                        uint32_t current = __atomic_load_n(
+                            (const uint32_t *)(target + i * 4), __ATOMIC_ACQUIRE);
+                        if (current != g_hook_prologue[i]) {
+                            reverted = 1;
+                            break;
+                        }
+                    }
+                    if (reverted) {
+                        for (uint64_t i = 0; i < kHookPrologueWords; ++i) {
+                            write_word(target + i * 4, g_hook_prologue[i],
+                                       "hook.prologue");
+                        }
+                        ++restored;
+                    }
+                }
+            }
+            if (restored > 0) {
+                ++rewrites;
+                LOGI("watchdog re-applied %d reverted site(s) (round=%d)",
+                     restored, rewrites);
+            }
+        }
+    }
     return NULL;
 }
 
